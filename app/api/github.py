@@ -20,6 +20,7 @@ from app.core.exceptions import (
 )
 from app.db.database import get_db
 from app.db.github import GitHubInstallation, GitHubRepository, GitHubWebhookEvent
+from app.db.repository_analysis_job import RepositoryAnalysisJob
 from app.db.redis import get_redis
 from app.db.user import User
 from app.schemas.github_schema import (
@@ -32,6 +33,7 @@ from app.schemas.github_schema import (
   GitHubWebhookEventResponse,
   GitHubWebhookResponse,
   GitHubWorkflowInvestigationResponse,
+  RepositoryAnalysisJobResponse,
 )
 from app.services.github_project_service import (
   check_installation_health,
@@ -46,6 +48,12 @@ from app.services.github_project_service import (
   list_connected_repositories,
   list_installations,
   list_webhook_events,
+)
+from app.services.repository_analysis_service import (
+  enqueue_repository_analysis,
+  get_latest_repository_analysis,
+  get_repository_analysis_job,
+  list_repository_analysis_jobs,
 )
 
 router = APIRouter(prefix="/projects/{project_id}/github", tags=["github"])
@@ -152,6 +160,27 @@ def _webhook_event_response(event: GitHubWebhookEvent) -> GitHubWebhookEventResp
     last_failure_code=event.last_failure_code,
     payload=event.payload,
     received_at=event.received_at,
+  )
+
+
+def _repository_analysis_response(
+  job: RepositoryAnalysisJob,
+  repository_id: int,
+) -> RepositoryAnalysisJobResponse:
+  return RepositoryAnalysisJobResponse(
+    id=str(job.id),
+    project_id=str(job.project_id),
+    repository_id=repository_id,
+    status=job.status,
+    progress=job.progress or {},
+    attempt_count=job.attempt_count,
+    failure_code=job.failure_code,
+    failure_detail=job.failure_detail,
+    analyzed_commit_sha=job.analyzed_commit_sha,
+    profile=job.profile,
+    created_at=job.created_at,
+    started_at=job.started_at,
+    completed_at=job.completed_at,
   )
 
 
@@ -328,6 +357,116 @@ async def get_project_repository(
   except GitHubNotFoundError as error:
     raise HTTPException(status_code=404, detail=str(error)) from error
   return await _repository_response(session, repository)
+
+
+@router.post(
+  "/repositories/{repository_id}/analysis",
+  response_model=RepositoryAnalysisJobResponse,
+  status_code=status.HTTP_202_ACCEPTED,
+  summary="Queue static analysis for a connected repository",
+)
+async def start_repository_analysis(
+  project_id: uuid.UUID,
+  repository_id: int,
+  user: User = Depends(get_current_user),
+  session: AsyncSession = Depends(get_db),
+) -> RepositoryAnalysisJobResponse:
+  try:
+    job, _created = await enqueue_repository_analysis(
+      session,
+      project_id,
+      repository_id,
+      user,
+    )
+  except (ProjectNotFoundError, PermissionDeniedError) as error:
+    raise _raise_project_access_error(error) from error
+  except GitHubNotFoundError as error:
+    raise HTTPException(status_code=404, detail=str(error)) from error
+  return _repository_analysis_response(job, repository_id)
+
+
+@router.get(
+  "/repositories/{repository_id}/analysis-jobs",
+  response_model=list[RepositoryAnalysisJobResponse],
+  summary="List repository analysis jobs",
+)
+async def list_repository_analyses(
+  project_id: uuid.UUID,
+  repository_id: int,
+  page: int = 1,
+  per_page: int = 20,
+  user: User = Depends(get_current_user),
+  session: AsyncSession = Depends(get_db),
+) -> list[RepositoryAnalysisJobResponse]:
+  if page < 1 or per_page < 1 or per_page > 100:
+    raise HTTPException(status_code=422, detail="Invalid pagination parameters")
+  try:
+    jobs = await list_repository_analysis_jobs(
+      session,
+      project_id,
+      repository_id,
+      user,
+      page=page,
+      per_page=per_page,
+    )
+  except (ProjectNotFoundError, PermissionDeniedError) as error:
+    raise _raise_project_access_error(error) from error
+  return [
+    _repository_analysis_response(job, repository_id)
+    for job in jobs
+  ]
+
+
+@router.get(
+  "/repositories/{repository_id}/analysis-jobs/{job_id}",
+  response_model=RepositoryAnalysisJobResponse,
+  summary="Get repository analysis job status and profile",
+)
+async def get_repository_analysis(
+  project_id: uuid.UUID,
+  repository_id: int,
+  job_id: uuid.UUID,
+  user: User = Depends(get_current_user),
+  session: AsyncSession = Depends(get_db),
+) -> RepositoryAnalysisJobResponse:
+  try:
+    job = await get_repository_analysis_job(
+      session,
+      project_id,
+      repository_id,
+      job_id,
+      user,
+    )
+  except (ProjectNotFoundError, PermissionDeniedError) as error:
+    raise _raise_project_access_error(error) from error
+  except GitHubNotFoundError as error:
+    raise HTTPException(status_code=404, detail=str(error)) from error
+  return _repository_analysis_response(job, repository_id)
+
+
+@router.get(
+  "/repositories/{repository_id}/architecture-profile",
+  response_model=RepositoryAnalysisJobResponse,
+  summary="Get the latest completed repository architecture profile",
+)
+async def get_repository_architecture_profile(
+  project_id: uuid.UUID,
+  repository_id: int,
+  user: User = Depends(get_current_user),
+  session: AsyncSession = Depends(get_db),
+) -> RepositoryAnalysisJobResponse:
+  try:
+    job = await get_latest_repository_analysis(
+      session,
+      project_id,
+      repository_id,
+      user,
+    )
+  except (ProjectNotFoundError, PermissionDeniedError) as error:
+    raise _raise_project_access_error(error) from error
+  except GitHubNotFoundError as error:
+    raise HTTPException(status_code=404, detail=str(error)) from error
+  return _repository_analysis_response(job, repository_id)
 
 
 @router.delete("/repositories/{repository_id}", status_code=status.HTTP_204_NO_CONTENT)

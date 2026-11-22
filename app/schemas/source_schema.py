@@ -13,6 +13,27 @@ from pydantic import (
   model_validator,
 )
 
+
+def _validate_resource_mapping(
+  mapping: dict[str, str] | None,
+) -> dict[str, str] | None:
+  if mapping is None:
+    return None
+  if not mapping:
+    raise ValueError("Resource mapping must contain at least one selector")
+  for key, value in mapping.items():
+    if (
+      not key
+      or len(key) > 255
+      or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]*", key) is None
+      or not value.strip()
+      or len(value) > 256
+      or any(ord(character) < 32 or ord(character) == 127 for character in value)
+    ):
+      raise ValueError("Resource mapping keys and values must be valid and nonblank")
+  return mapping
+
+
 class SourceCreateRequest(BaseModel):
   name: str = Field(min_length=1, max_length=120)
   environment_id: uuid.UUID | None = None
@@ -45,6 +66,15 @@ class SourceCreateRequest(BaseModel):
   trace_bearer_token: SecretStr | None = None
   trace_service_name: str | None = Field(default=None, max_length=255)
   trace_resource_attributes: dict[str, str] = Field(default_factory=dict)
+  resource_mapping: dict[str, str] | None = Field(default=None, max_length=10)
+
+  @field_validator("resource_mapping")
+  @classmethod
+  def validate_resource_mapping(
+    cls,
+    mapping: dict[str, str] | None,
+  ) -> dict[str, str] | None:
+    return _validate_resource_mapping(mapping)
 
   @field_validator("name")
   @classmethod
@@ -227,7 +257,16 @@ class LokiSourceConfigurationRequest(BaseModel):
   loki_username: str | None = Field(default=None, max_length=255)
   loki_password: SecretStr | None = None
   loki_bearer_token: SecretStr | None = None
+  resource_mapping: dict[str, str] | None = Field(default=None, max_length=10)
   enabled: bool = True
+
+  @field_validator("resource_mapping")
+  @classmethod
+  def validate_resource_mapping(
+    cls,
+    mapping: dict[str, str] | None,
+  ) -> dict[str, str] | None:
+    return _validate_resource_mapping(mapping)
 
   @model_validator(mode="after")
   def validate_loki_configuration(self) -> Self:
@@ -248,7 +287,16 @@ class PrometheusSourceConfigurationRequest(BaseModel):
   prometheus_username: str | None = Field(default=None, max_length=255)
   prometheus_password: SecretStr | None = None
   prometheus_bearer_token: SecretStr | None = None
+  resource_mapping: dict[str, str] | None = Field(default=None, max_length=10)
   enabled: bool = True
+
+  @field_validator("resource_mapping")
+  @classmethod
+  def validate_resource_mapping(
+    cls,
+    mapping: dict[str, str] | None,
+  ) -> dict[str, str] | None:
+    return _validate_resource_mapping(mapping)
 
   @model_validator(mode="after")
   def validate_prometheus_configuration(self) -> Self:
@@ -340,7 +388,16 @@ class TraceSourceConfigurationRequest(BaseModel):
   trace_bearer_token: SecretStr | None = None
   trace_service_name: str | None = Field(default=None, max_length=255)
   trace_resource_attributes: dict[str, str] = Field(default_factory=dict)
+  resource_mapping: dict[str, str] | None = Field(default=None, max_length=10)
   enabled: bool = True
+
+  @field_validator("resource_mapping")
+  @classmethod
+  def validate_resource_mapping(
+    cls,
+    mapping: dict[str, str] | None,
+  ) -> dict[str, str] | None:
+    return _validate_resource_mapping(mapping)
 
   @model_validator(mode="after")
   def validate_trace_source(self) -> Self:
@@ -384,6 +441,7 @@ class SourcePatchRequest(BaseModel):
   trace_bearer_token: SecretStr | None = None
   trace_service_name: str | None = Field(default=None, max_length=255)
   trace_resource_attributes: dict[str, str] | None = None
+  resource_mapping: dict[str, str] | None = Field(default=None, max_length=10)
 
   @field_validator("name")
   @classmethod
@@ -421,11 +479,12 @@ class SourcePatchRequest(BaseModel):
       "trace_password",
       "trace_bearer_token",
       "trace_resource_attributes",
+      "resource_mapping",
     ):
       if (
         field in fields_set
         and getattr(self, field) is None
-        and field != "environment_id"
+        and field not in {"environment_id", "resource_mapping"}
       ):
         raise ValueError(f"{field} cannot be null")
     for prefix in ("loki", "prometheus", "trace"):
@@ -447,6 +506,14 @@ class SourcePatchRequest(BaseModel):
           getattr(self, credential_fields[2]),
         )
     return self
+
+  @field_validator("resource_mapping")
+  @classmethod
+  def validate_resource_mapping(
+    cls,
+    mapping: dict[str, str] | None,
+  ) -> dict[str, str] | None:
+    return _validate_resource_mapping(mapping)
 
 
 class TraceQueryRequest(BaseModel):
@@ -538,6 +605,13 @@ class SourceResponse(BaseModel):
     "unavailable",
   ] = "not_checked"
   prometheus_last_checked_at: datetime | None = None
+  resource_mapping: dict[str, str] | None = None
+  resource_mapping_status: Literal[
+    "unverified",
+    "verified",
+    "unavailable",
+  ] = "unverified"
+  resource_mapping_verified_at: datetime | None = None
   trace_backend: str | None = None
   trace_url: str | None = None
   trace_tenant_id: str | None = None
@@ -549,6 +623,15 @@ class SourceResponse(BaseModel):
     "not_checked"
   )
   trace_last_checked_at: datetime | None = None
+
+
+class SourceResourceDiscoveryResponse(BaseModel):
+  source_id: uuid.UUID
+  source_type: Literal["prometheus", "loki", "traces", "docker"]
+  labels: list[str]
+  values_returned: Literal[False] = False
+  detail: str
+
 
 class SourceCredentialResponse(SourceResponse):
   credential: str

@@ -56,6 +56,7 @@ from app.services.source_service import (
   get_project_loki_source,
   get_project_prometheus_source,
   get_project_trace_source,
+  require_verified_resource_mapping,
 )
 from app.services.trace_service import TraceQuery, retrieve_incident_traces
 
@@ -226,6 +227,7 @@ async def investigate_incident_integrations(
         request.prometheus.source_id,
         user,
       )
+      resource_mapping = require_verified_resource_mapping(source)
       query = request.prometheus
       if (
         isinstance(query, PrometheusInstantQueryRequest)
@@ -239,6 +241,7 @@ async def investigate_incident_integrations(
         base_url=source.prometheus_url or "",
         auth_type=source.prometheus_auth_type or "none",
         auth_ciphertext=source.prometheus_auth_ciphertext,
+        resource_mapping=resource_mapping,
       )
       source_id = source.id
       await _rollback_and_refresh_user(session, user)
@@ -276,6 +279,7 @@ async def investigate_incident_integrations(
         request.traces.source_id,
         user,
       )
+      resource_mapping = require_verified_resource_mapping(source)
       query = request.traces
       service_name = query.service_name or (
         source.trace_service_name if query.trace_id is None else None
@@ -284,6 +288,11 @@ async def investigate_incident_integrations(
         dict(query.resource_attributes)
         if query.trace_id is not None
         else {
+          **{
+            key: value
+            for key, value in resource_mapping.items()
+            if key != "service.name"
+          },
           **(source.trace_resource_attributes or {}),
           **query.resource_attributes,
         }
@@ -348,12 +357,21 @@ async def investigate_incident_integrations(
         request.loki.source_id,
         user,
       )
+      resource_mapping = require_verified_resource_mapping(source)
       query = request.loki
       incident_labels = await get_incident_log_labels(session, incident_id)
       if not incident_labels:
         results["loki"] = IntegrationInvestigationResult(
           status="unavailable",
           detail="Incident has no Grafana or Alertmanager labels for Loki correlation.",
+        )
+      elif any(
+        incident_labels.get(key) != value
+        for key, value in resource_mapping.items()
+      ):
+        results["loki"] = IntegrationInvestigationResult(
+          status="unavailable",
+          detail="Incident labels do not match this Loki source's verified project mapping.",
         )
       elif any(
         incident_labels.get(key) != value
@@ -370,16 +388,28 @@ async def investigate_incident_integrations(
         )
       else:
         await rate_limit_loki_queries(redis, source.id)
+        if any(
+          query.labels.get(key) not in {None, value}
+          for key, value in resource_mapping.items()
+        ):
+          raise SourceConfigurationError(
+            "Loki selector conflicts with the verified project resource mapping",
+          )
         connection = LokiConnection(
           base_url=source.loki_url or "",
           tenant_id=source.loki_tenant_id,
           auth_type=source.loki_auth_type or "none",
           auth_ciphertext=source.loki_auth_ciphertext,
+          resource_mapping=resource_mapping,
         )
         source_id = source.id
+        selector_labels = {
+          **resource_mapping,
+          **query.labels,
+        }
         selector = "{" + ",".join(
           f"{key}={json.dumps(value, ensure_ascii=False)}"
-          for key, value in sorted(query.labels.items())
+          for key, value in sorted(selector_labels.items())
         ) + "}"
         await _rollback_and_refresh_user(session, user)
         loki_result = await query_loki(
@@ -394,7 +424,7 @@ async def investigate_incident_integrations(
           project_id,
           incident_id,
           source_id,
-          query.labels,
+          selector_labels,
           loki_result,
         )
         results["loki"] = IntegrationInvestigationResult(
@@ -418,6 +448,7 @@ async def investigate_incident_integrations(
         request.docker.source_id,
         user,
       )
+      resource_mapping = require_verified_resource_mapping(source)
       source_id = source.id
       await _rollback_and_refresh_user(session, user)
       investigation = await collect_docker_investigation(
@@ -425,6 +456,7 @@ async def investigate_incident_integrations(
         project_id,
         request.docker.container_id,
         request.docker.log_tail_lines,
+        resource_mapping,
       )
       evidence = await persist_docker_investigation(
         session,

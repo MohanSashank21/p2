@@ -1,19 +1,24 @@
 import hashlib
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.exceptions import SourceConfigurationError
 from app.db.incident import Incident, IncidentEvidence
 from app.db.incident_source import IncidentSource, ProviderAlert
+from app.db.monitoring_investigation_job import MonitoringInvestigationJob
 from app.schemas.source_schema import (
   AlertmanagerAlertPayload,
   AlertmanagerAlertResult,
   AlertmanagerWebhookPayload,
+)
+from app.services.resource_mapping_service import (
+  _ensure_mapping_is_project_unique,
 )
 
 _ZERO_TIMESTAMP_YEAR = 1
@@ -179,6 +184,94 @@ async def _create_alert(
   return alert
 
 
+async def enqueue_monitoring_investigation_jobs(
+  session: AsyncSession,
+  source: IncidentSource,
+  results: list[AlertmanagerAlertResult],
+) -> None:
+  if (
+    not settings.AI_INVESTIGATION_ENABLED
+    or settings.GEMINI_API_KEY is None
+    or not source.enabled
+    or source.resource_mapping_status != "verified"
+  ):
+    return
+
+  locked_source = await session.scalar(
+    select(IncidentSource)
+    .where(IncidentSource.id == source.id)
+    .with_for_update(),
+  )
+  if (
+    locked_source is None
+    or not locked_source.enabled
+    or locked_source.project_id != source.project_id
+    or locked_source.source_type not in {"alertmanager", "grafana"}
+    or locked_source.resource_mapping_status != "verified"
+  ):
+    return
+  for result in results:
+    if (
+      result.status != "firing"
+      or result.alert_id is None
+      or result.incident_id is None
+    ):
+      continue
+    alert = await session.scalar(
+      select(ProviderAlert).where(
+        ProviderAlert.id == result.alert_id,
+        ProviderAlert.source_id == source.id,
+        ProviderAlert.project_id == source.project_id,
+        ProviderAlert.incident_id == result.incident_id,
+        ProviderAlert.status == "firing",
+      ),
+    )
+    if alert is None:
+      continue
+    existing = await session.scalar(
+      select(MonitoringInvestigationJob.id).where(
+        MonitoringInvestigationJob.incident_id == alert.incident_id,
+      ),
+    )
+    if existing is None:
+      session.add(
+        MonitoringInvestigationJob(
+          project_id=source.project_id,
+          source_id=source.id,
+          incident_id=alert.incident_id,
+          available_at=datetime.now(UTC) + timedelta(minutes=5),
+        ),
+      )
+
+
+async def release_monitoring_investigation_jobs(
+  session: AsyncSession,
+  source: IncidentSource,
+  results: list[AlertmanagerAlertResult],
+) -> None:
+  incident_ids = {
+    result.incident_id
+    for result in results
+    if result.status == "firing" and result.incident_id is not None
+  }
+  if not incident_ids:
+    return
+  jobs = await session.scalars(
+    select(MonitoringInvestigationJob)
+    .where(
+      MonitoringInvestigationJob.project_id == source.project_id,
+      MonitoringInvestigationJob.source_id == source.id,
+      MonitoringInvestigationJob.incident_id.in_(incident_ids),
+      MonitoringInvestigationJob.status == "pending",
+    )
+    .with_for_update(),
+  )
+  now = datetime.now(UTC)
+  for job in jobs:
+    job.available_at = now
+  await session.commit()
+
+
 async def _update_alert(
   session: AsyncSession,
   alert: ProviderAlert,
@@ -269,6 +362,27 @@ async def receive_provider_alert_payload(
       f"{provider.title()} source changed while processing notification",
     )
 
+  resource_mapping = locked_source.resource_mapping or {}
+  if not resource_mapping:
+    raise SourceConfigurationError(
+      f"{provider.title()} source requires a project resource mapping",
+    )
+  await _ensure_mapping_is_project_unique(
+    session,
+    locked_source,
+    resource_mapping,
+  )
+  if any(
+    incoming.labels.get(key) != value
+    for incoming in payload.alerts
+    for key, value in resource_mapping.items()
+  ):
+    raise SourceConfigurationError(
+      f"{provider.title()} notification does not match the project's resource mapping",
+    )
+  locked_source.resource_mapping_status = "verified"
+  locked_source.resource_mapping_verified_at = datetime.now(UTC)
+
   now = datetime.now(UTC)
   results: list[AlertmanagerAlertResult] = []
   for index, incoming in enumerate(payload.alerts):
@@ -335,5 +449,10 @@ async def receive_provider_alert_payload(
       ),
     )
 
+  await enqueue_monitoring_investigation_jobs(
+    session,
+    locked_source,
+    results,
+  )
   await session.commit()
   return results

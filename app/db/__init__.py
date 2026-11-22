@@ -5,8 +5,10 @@ from app.db import (
     incident,
     incident_source,
     investigation_run,
+    monitoring_investigation_job,
     project,
     project_membership,
+    repository_analysis_job,
     user,
 )
 
@@ -17,7 +19,9 @@ __all__ = [
     'incident',
     'incident_source',
     'investigation_run',
+    'monitoring_investigation_job',
     'project',
     'project_membership',
+    'repository_analysis_job',
     'user',
 ]

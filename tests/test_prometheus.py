@@ -110,6 +110,43 @@ async def test_instant_query_encodes_promql_and_preserves_metric_data(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_prometheus_query_is_scoped_to_verified_resource_mapping(monkeypatch):
+  monkeypatch.setattr(settings, "PROMETHEUS_ALLOWED_HOSTS", "prometheus.test:9090")
+  requests: list[httpx.Request] = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    requests.append(request)
+    return httpx.Response(
+      200,
+      json=_vector_response(
+        {
+          "metric": {"__name__": "up", "service": "api"},
+          "value": [1793448000, "1"],
+        },
+      ),
+    )
+
+  _patch_transport(monkeypatch, handler)
+  result = await query_prometheus(
+    PrometheusConnection(
+      base_url="http://prometheus.test:9090",
+      auth_type="none",
+      auth_ciphertext=None,
+      resource_mapping={"service": "api"},
+    ),
+    PrometheusInstantQueryRequest(
+      source_id=uuid.uuid4(),
+      expression="up",
+    ),
+  )
+
+  assert requests[0].url.params["query"] == (
+    '(up) and on (service) {service="api"}'
+  )
+  assert result.expression == requests[0].url.params["query"]
+
+
+@pytest.mark.asyncio
 async def test_range_query_caps_timeout_and_series_limit(monkeypatch):
   monkeypatch.setattr(settings, "PROMETHEUS_ALLOWED_HOSTS", "prometheus.test:9090")
   monkeypatch.setattr(settings, "PROMETHEUS_QUERY_TIMEOUT_SECONDS", 5)
@@ -646,6 +683,8 @@ async def test_prometheus_tool_resolves_source_from_authorized_context(monkeypat
     prometheus_url="http://prometheus.test:9090",
     prometheus_auth_type="none",
     prometheus_auth_ciphertext=None,
+    resource_mapping={"service": "api"},
+    resource_mapping_status="verified",
   )
   get_source = AsyncMock(return_value=source)
   query = AsyncMock(
@@ -691,6 +730,7 @@ async def test_prometheus_tool_resolves_source_from_authorized_context(monkeypat
     base_url=source.prometheus_url,
     auth_type="none",
     auth_ciphertext=None,
+    resource_mapping=source.resource_mapping,
   )
   assert call.args[1].source_id == source_id
   get_source.assert_awaited_once_with(

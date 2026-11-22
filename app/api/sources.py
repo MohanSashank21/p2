@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user
 from app.core.exceptions import (
+  DockerIntegrationError,
   PermissionDeniedError,
   LokiIntegrationError,
   PrometheusIntegrationError,
@@ -36,6 +37,7 @@ from app.schemas.source_schema import (
   SourceEventAcceptedResponse,
   SourceEventDetailResponse,
   SourceEventResponse,
+  SourceResourceDiscoveryResponse,
   SourceResponse,
   SourcePatchRequest,
   LokiSourceConfigurationRequest,
@@ -43,7 +45,10 @@ from app.schemas.source_schema import (
   TraceSourceConfigurationRequest,
 )
 from app.services.redis_service import rate_limit_source_events
-from app.services.alertmanager_service import receive_provider_alert_payload
+from app.services.alertmanager_service import (
+  release_monitoring_investigation_jobs,
+  receive_provider_alert_payload,
+)
 from app.services.loki_service import automatically_retrieve_loki_logs
 from app.services.source_service import (
   authenticate_source,
@@ -62,6 +67,10 @@ from app.services.source_service import (
   update_source,
   validate_prometheus_source_connection,
   validate_trace_source_connection,
+)
+from app.services.resource_mapping_service import (
+  discover_source_resources,
+  verify_source_resource_mapping,
 )
 
 router = APIRouter(tags=["event sources"])
@@ -116,6 +125,9 @@ def _source_response(source: IncidentSource) -> SourceResponse:
     prometheus_auth_configured=source.prometheus_auth_ciphertext is not None,
     prometheus_connection_status=source.prometheus_connection_status,
     prometheus_last_checked_at=source.prometheus_last_checked_at,
+    resource_mapping=source.resource_mapping,
+    resource_mapping_status=source.resource_mapping_status,
+    resource_mapping_verified_at=source.resource_mapping_verified_at,
     trace_backend=source.trace_backend,
     trace_url=source.trace_url,
     trace_tenant_id=source.trace_tenant_id,
@@ -667,6 +679,78 @@ async def validate_trace_source(
   return _source_response(source)
 
 
+@router.get(
+  "/projects/{project_id}/sources/{source_id}/resources",
+  response_model=SourceResourceDiscoveryResponse,
+)
+async def discover_project_source_resources(
+  project_id: uuid.UUID,
+  source_id: uuid.UUID,
+  user: User = Depends(get_current_user),
+  session: AsyncSession = Depends(get_db),
+) -> SourceResourceDiscoveryResponse:
+  try:
+    resources = await discover_source_resources(
+      session,
+      project_id,
+      source_id,
+      user,
+    )
+  except (ProjectNotFoundError, PermissionDeniedError) as error:
+    raise _raise_project_access_error(error) from error
+  except SourceNotFoundError as error:
+    raise HTTPException(status_code=404, detail=str(error)) from error
+  except SourceConfigurationError as error:
+    raise HTTPException(status_code=409, detail=str(error)) from error
+  except (
+    DockerIntegrationError,
+    LokiIntegrationError,
+    PrometheusIntegrationError,
+    TraceIntegrationError,
+  ) as error:
+    raise HTTPException(
+      status_code=error.status_code,
+      detail=error.detail,
+    ) from error
+  return SourceResourceDiscoveryResponse(**resources)
+
+
+@router.post(
+  "/projects/{project_id}/sources/{source_id}/resource-mapping/verify",
+  response_model=SourceResponse,
+)
+async def verify_project_source_resource_mapping(
+  project_id: uuid.UUID,
+  source_id: uuid.UUID,
+  user: User = Depends(get_current_user),
+  session: AsyncSession = Depends(get_db),
+) -> SourceResponse:
+  try:
+    source = await verify_source_resource_mapping(
+      session,
+      project_id,
+      source_id,
+      user,
+    )
+  except (ProjectNotFoundError, PermissionDeniedError) as error:
+    raise _raise_project_access_error(error) from error
+  except SourceNotFoundError as error:
+    raise HTTPException(status_code=404, detail=str(error)) from error
+  except SourceConfigurationError as error:
+    raise HTTPException(status_code=409, detail=str(error)) from error
+  except (
+    DockerIntegrationError,
+    LokiIntegrationError,
+    PrometheusIntegrationError,
+    TraceIntegrationError,
+  ) as error:
+    raise HTTPException(
+      status_code=error.status_code,
+      detail=error.detail,
+    ) from error
+  return _source_response(source)
+
+
 @router.post(
   "/webhooks/sources/{source_id}",
   response_model=SourceEventAcceptedResponse,
@@ -799,7 +883,7 @@ async def receive_alertmanager_event(
   except SourceConfigurationError as error:
     raise HTTPException(
       status_code=status.HTTP_409_CONFLICT,
-      detail="Alertmanager source changed while processing notification",
+      detail=str(error),
     ) from error
   await _automatically_retrieve_alert_logs(
     session,
@@ -808,6 +892,7 @@ async def receive_alertmanager_event(
     payload,
     results,
   )
+  await release_monitoring_investigation_jobs(session, source, results)
   return AlertmanagerWebhookResponse(
     received=len(results),
     created=sum(result.outcome == "created" for result in results),
@@ -909,7 +994,7 @@ async def receive_grafana_event(
   except SourceConfigurationError as error:
     raise HTTPException(
       status_code=status.HTTP_409_CONFLICT,
-      detail="Grafana source changed while processing notification",
+      detail=str(error),
     ) from error
   await _automatically_retrieve_alert_logs(
     session,
@@ -918,6 +1003,7 @@ async def receive_grafana_event(
     payload,
     results,
   )
+  await release_monitoring_investigation_jobs(session, source, results)
   return GrafanaWebhookResponse(
     received=len(results),
     created=sum(result.outcome == "created" for result in results),

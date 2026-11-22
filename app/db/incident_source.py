@@ -36,6 +36,10 @@ class IncidentSource(Base):
       "prometheus_connection_status IN ('not_checked', 'connected', 'unavailable')",
       name="ck_incident_sources_prometheus_connection_status",
     ),
+    CheckConstraint(
+      "resource_mapping_status IN ('unverified', 'verified', 'unavailable')",
+      name="ck_incident_sources_resource_mapping_status",
+    ),
   )
 
   id: Mapped[uuid.UUID] = mapped_column(
@@ -76,6 +80,17 @@ class IncidentSource(Base):
     server_default="not_checked",
   )
   prometheus_last_checked_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True),
+    nullable=True,
+  )
+  resource_mapping: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+  resource_mapping_status: Mapped[str] = mapped_column(
+    String(16),
+    nullable=False,
+    default="unverified",
+    server_default="unverified",
+  )
+  resource_mapping_verified_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True),
     nullable=True,
   )

@@ -179,6 +179,20 @@ def _container_summary(container: Any) -> dict[str, Any]:
   }
 
 
+def _container_matches_mapping(
+  container: Any,
+  resource_mapping: dict[str, str] | None,
+) -> bool:
+  if resource_mapping is None:
+    return True
+  config = (container.attrs or {}).get("Config") or {}
+  labels = config.get("Labels") or {}
+  return isinstance(labels, dict) and all(
+    labels.get(key) == value
+    for key, value in resource_mapping.items()
+  )
+
+
 def _collect_logs(
   container: Any,
   tail_lines: int,
@@ -451,6 +465,7 @@ def _collect_investigation_sync(
   client: docker.DockerClient,
   container_id: str,
   log_tail_lines: int,
+  resource_mapping: dict[str, str] | None,
 ) -> tuple[dict[str, Any], list[str], list[dict[str, str]]]:
   unavailable: list[str] = []
   errors: list[dict[str, str]] = []
@@ -465,6 +480,11 @@ def _collect_investigation_sync(
       503,
       "Docker daemon is unavailable or rejected the container inspection request",
     ) from error
+
+  if not _container_matches_mapping(container, resource_mapping):
+    raise DockerContainerNotFoundError(
+      "Container does not match this project's verified Docker resource mapping",
+    )
 
   attrs = container.attrs or {}
   state = attrs.get("State") or {}
@@ -601,6 +621,7 @@ def _collect_with_client(
   project_id: uuid.UUID,
   container_id: str,
   log_tail_lines: int,
+  resource_mapping: dict[str, str] | None,
 ) -> dict[str, Any]:
   collected_at = datetime.now(UTC)
   try:
@@ -621,6 +642,7 @@ def _collect_with_client(
       client,
       container_id,
       log_tail_lines,
+      resource_mapping,
     )
     return _investigation_payload(
       source_id,
@@ -686,7 +708,9 @@ async def validate_docker_connection() -> dict[str, Any]:
     raise DockerIntegrationError(504, "Docker daemon connection timed out") from error
 
 
-async def list_docker_containers() -> dict[str, Any]:
+async def list_docker_containers(
+  resource_mapping: dict[str, str] | None = None,
+) -> dict[str, Any]:
   def list_containers() -> dict[str, Any]:
     client = create_docker_client()
     try:
@@ -696,9 +720,14 @@ async def list_docker_containers() -> dict[str, Any]:
         limit=MAX_DOCKER_CONTAINERS + 1,
       )
       truncated = len(containers) > MAX_DOCKER_CONTAINERS
+      containers = [
+        container
+        for container in containers[:MAX_DOCKER_CONTAINERS]
+        if _container_matches_mapping(container, resource_mapping)
+      ]
       summaries = [
         _container_summary(container)
-        for container in containers[:MAX_DOCKER_CONTAINERS]
+        for container in containers
       ]
       return {
         "containers": summaries,
@@ -727,6 +756,7 @@ async def collect_docker_investigation(
   project_id: uuid.UUID,
   container_id: str,
   log_tail_lines: int,
+  resource_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
   max_duration = settings.DOCKER_QUERY_TIMEOUT_SECONDS * 6 + 1
   try:
@@ -737,6 +767,7 @@ async def collect_docker_investigation(
         project_id,
         container_id,
         log_tail_lines,
+        resource_mapping,
       ),
       timeout=max_duration,
     )

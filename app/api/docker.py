@@ -27,7 +27,10 @@ from app.services.docker_service import (
   validate_docker_connection,
 )
 from app.services.incident_service import get_project_incident
-from app.services.source_service import get_project_docker_source
+from app.services.source_service import (
+  get_project_docker_source,
+  require_verified_resource_mapping,
+)
 
 router = APIRouter(tags=["docker investigation"])
 
@@ -79,9 +82,10 @@ async def list_docker_source_containers(
   session: AsyncSession = Depends(get_db),
 ) -> DockerContainerListResponse:
   try:
-    await get_project_docker_source(session, project_id, source_id, user)
+    source = await get_project_docker_source(session, project_id, source_id, user)
+    resource_mapping = require_verified_resource_mapping(source)
     await session.rollback()
-    result = await list_docker_containers()
+    result = await list_docker_containers(resource_mapping)
   except (ProjectNotFoundError, PermissionDeniedError) as error:
     raise _raise_access_error(error) from error
   except SourceNotFoundError as error:
@@ -136,6 +140,7 @@ async def investigate_docker_container(
 
   source_id = source.id
   source_project_id = source.project_id
+  resource_mapping = require_verified_resource_mapping(source)
   incident_id = incident.id if incident is not None else None
   await session.rollback()
   investigation = await collect_docker_investigation(
@@ -143,6 +148,7 @@ async def investigate_docker_container(
     source_project_id,
     request.container_id,
     request.log_tail_lines,
+    resource_mapping,
   )
   evidence_id = None
   if incident_id is not None:

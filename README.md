@@ -701,14 +701,22 @@ Authorization bearer token and enable resolved notifications. See the
 
 When a Grafana or Alertmanager firing notification creates or updates an
 incident, OpsPilot automatically checks each enabled Loki source in that
-project. It discovers which alert label name/value pairs exist in Loki, then
-queries matching logs from five minutes before the alert start through receipt
-time (capped at six hours) and stores them as incident evidence. The webhook
-response reports successful, empty, skipped, rate-limited, or failed retrieval
-status for each Loki source. Loki failures do not undo the already-persisted
-alert; a later firing notification retries if no Loki evidence was stored.
-Manual incidents do not trigger automatic Loki retrieval because they do not
-provide provider alert labels or a firing timestamp.
+project. It queries matching logs from five minutes before the alert start
+through receipt time (capped at six hours) and stores them as incident
+evidence. The webhook response reports successful, empty, skipped,
+rate-limited, or failed retrieval status for each Loki source. Loki failures do
+not undo the already-persisted alert; a later firing notification retries if
+no Loki evidence was stored. Manual incidents do not trigger automatic Loki
+retrieval because they do not provide provider alert labels or a firing
+timestamp.
+
+If bounded AI investigation is enabled and `GEMINI_API_KEY` is configured,
+the webhook queues an investigation after the alert and automatic Loki
+retrieval are persisted. A database worker runs the existing read-only
+LangGraph workflow using the project owner's access, with bounded model and
+tool budgets, expiring leases, deduplication, and bounded retries. Resolved
+alerts do not start an investigation. The run is advisory: it can recommend
+remediation but does not apply changes.
 
 To create an Alertmanager source, an owner uses
 `POST /projects/{project_id}/sources` with:
@@ -734,6 +742,8 @@ reopens the same incident.
 | `POST /projects/{project_id}/sources` | Create a generic webhook, Alertmanager, Grafana, Loki, Prometheus, Tempo trace, or Docker source; owner only. |
 | `GET /projects/{project_id}/sources` | List source metadata; project members only. |
 | `GET /projects/{project_id}/sources/{source_id}` | Retrieve one source within the project; project members only. |
+| `GET /projects/{project_id}/sources/{source_id}/resources` | Discover provider label or attribute names without returning resource values; project members only. |
+| `POST /projects/{project_id}/sources/{source_id}/resource-mapping/verify` | Verify a saved resource mapping against provider data and check cross-project overlap; owner only. |
 | `PATCH /projects/{project_id}/sources/{source_id}` | Partially update source name, environment, enabled state, or its provider configuration; owner only. Omitted fields are preserved. Set a provider's `*_auth_type` to `none` to clear its stored credentials. |
 | `DELETE /projects/{project_id}/sources/{source_id}` | Delete an unused source; owner only. Sources with event, alert, or evidence history cannot be deleted and should be disabled instead. |
 | `POST /projects/{project_id}/sources/{source_id}/rotate-credential` | Rotate the source secret; owner only. |
@@ -755,6 +765,18 @@ reopens the same incident.
 | `GET /projects/{project_id}/events` | List received webhook events. |
 | `GET /projects/{project_id}/events/{event_id}` | Retrieve one event and its original payload. |
 
+Monitoring sources require a saved, provider-specific `resource_mapping`
+before querying or persisting telemetry. Discovery returns label or attribute
+names only; it does not disclose values from other projects. Verification
+checks the configured values against recent provider data and rejects mappings
+that overlap another project's mapping on the same provider scope. Existing
+sources are migrated as `unverified`; editing a mapping resets verification.
+Prometheus, Loki, Tempo, and Docker query paths enforce the verified mapping.
+Alertmanager and Grafana batches that do not match their source mapping are
+rejected before any alert in the batch is ingested. These safeguards isolate
+data by configured mappings; they do not prove that a live Portfolio
+deployment is connected or supplying telemetry.
+
 Incident statuses start at `open`; supported transitions are
 `open` to `acknowledged` or `resolved`, `acknowledged` to `open` or `resolved`,
 and `resolved` to `open`. An incident with a linked firing Alertmanager alert
@@ -765,6 +787,26 @@ investigation endpoint is available but not quality-validated; cross-alert
 correlation and remediation workflows are not implemented.
 
 ## GitHub App integration
+
+### Repository architecture analysis
+
+After a repository is connected to a project, P2 can queue a bounded static
+analysis job:
+
+```text
+POST /projects/{project_id}/github/repositories/{repository_id}/analysis
+GET  /projects/{project_id}/github/repositories/{repository_id}/analysis-jobs
+GET  /projects/{project_id}/github/repositories/{repository_id}/analysis-jobs/{job_id}
+GET  /projects/{project_id}/github/repositories/{repository_id}/architecture-profile
+```
+
+The repository worker verifies installation/repository access, retrieves the
+default branch and current commit, reads a bounded allowlist of manifests,
+configuration files, infrastructure files and GitHub Actions workflows, and
+persists an architecture profile. It does not execute repository code or send
+repository secrets to the model. The profile distinguishes deterministic
+repository findings from inferred observations and lists the actual P2 connector
+registry with connection and verification limitations.
 
 Configure the GitHub App in the API process environment with
 `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, and
@@ -846,9 +888,10 @@ lifecycle intake, Loki log evidence retrieval, manual and webhook-created
 incidents, persisted evidence, operator-triggered grounded internet search,
 and caller-directed investigations across configured integrations. A
 feature-gated Gemini synthesis endpoint can produce a bounded report from
-evidence on a completed investigation run, and a separately gated, bounded
-Gemini-backed LangGraph endpoint can conduct an operator-triggered read-only
-investigation. Neither feature is validated for root-cause accuracy.
+evidence on a completed investigation run. A separately gated, bounded
+Gemini-backed LangGraph endpoint supports operator-triggered investigations
+and durable event-triggered investigations for mapped firing monitoring
+alerts. Neither feature is validated for root-cause accuracy.
 Remediation and a frontend are not implemented in this backend checkout. The
 migration removing the legacy organization and invitation schema refuses to
 run while records in those legacy tables remain; it preserves users, projects,

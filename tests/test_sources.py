@@ -6,6 +6,8 @@ import secrets
 import socket
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite://")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379")
@@ -35,6 +37,8 @@ from app.db.database import get_db
 from app.db.environment import Environment
 from app.db.incident import Incident, IncidentEvidence
 from app.db.incident_source import AlertmanagerAlert, IncidentSource, SourceEvent
+from app.db.investigation_run import InvestigationRun
+from app.db.monitoring_investigation_job import MonitoringInvestigationJob
 from app.db.github import (
   GitHubInstallation,
   GitHubRepository,
@@ -57,8 +61,15 @@ from app.services import (
   incident_investigation_service,
   loki_service,
   prometheus_service,
+  resource_mapping_service,
   trace_service,
 )
+from app.services.monitoring_investigation_worker import (
+  _claim_next_job,
+  _record_job_failure,
+)
+from app.services import monitoring_investigation_worker
+from app.services.investigation_run_service import complete_agent_investigation_run
 from app.services.source_service import get_project_prometheus_source
 from app.tools.contracts import ToolContext
 from app.tools.registry import create_tool_registry
@@ -186,7 +197,6 @@ async def _create_project(
   assert response.status_code == 201
   return uuid.UUID(response.json()["id"])
 
-
 async def _create_member(
   session_factory: async_sessionmaker[AsyncSession],
   project_id: uuid.UUID,
@@ -211,17 +221,43 @@ async def _create_source(
   name: str = "Production alerts",
   environment_id: uuid.UUID | None = None,
   source_type: str = "generic_webhook",
+  resource_mapping: dict[str, str] | None = None,
 ):
+  if resource_mapping is None and source_type in {
+    "alertmanager",
+    "docker",
+    "grafana",
+    "loki",
+  }:
+    resource_mapping = {"service": "api"}
   return await client.post(
     f"/projects/{project_id}/sources",
     json={
       "name": name,
       "source_type": source_type,
       "environment_id": str(environment_id) if environment_id else None,
+      **(
+        {"resource_mapping": resource_mapping}
+        if resource_mapping is not None
+        else {}
+      ),
       **({"loki_url": "https://loki.test"} if source_type == "loki" else {}),
     },
     headers=_headers(owner),
   )
+
+
+async def _mark_resource_mapping_verified(
+  session_factory: async_sessionmaker[AsyncSession],
+  source_id: uuid.UUID,
+) -> None:
+  async with session_factory() as session:
+    source = await session.get(IncidentSource, source_id)
+    assert source is not None
+    assert source.resource_mapping
+    source.resource_mapping_status = "verified"
+    source.resource_mapping_verified_at = datetime.now(UTC)
+    await session.commit()
 
 
 def _alertmanager_payload(
@@ -258,6 +294,7 @@ def _alertmanager_alert(
       "alertname": name,
       "severity": severity,
       "instance": "server-01",
+      "service": "api",
       **(labels or {}),
     },
     "annotations": {
@@ -283,6 +320,7 @@ def _grafana_alert(
       "alertname": "HighCPU",
       "severity": "critical",
       "instance": "server-01",
+      "service": "api",
     },
     "annotations": {
       "summary": "CPU usage exceeded 90%",
@@ -333,6 +371,8 @@ async def test_source_creation_returns_one_time_credential_and_is_project_scoped
   source_id = uuid.UUID(payload["id"])
   assert payload["project_id"] == str(project_id)
   assert payload["enabled"] is True
+  assert payload["resource_mapping"] is None
+  assert payload["resource_mapping_status"] == "unverified"
 
   listed = await client.get(
     f"/projects/{project_id}/sources",
@@ -355,6 +395,146 @@ async def test_source_creation_returns_one_time_credential_and_is_project_scoped
   assert source is not None
   assert source.credential_hash != credential
   assert len(source.credential_hash) == 64
+
+
+@pytest.mark.asyncio
+async def test_resource_mapping_is_project_scoped_and_changes_reset_verification(
+  source_client,
+):
+  client, session_factory, _redis = source_client
+  owner = await _create_user(session_factory, "mapping-owner")
+  project_id = await _create_project(client, owner, "Mapped project")
+  created = await _create_source(client, project_id, owner)
+  source_id = created.json()["id"]
+  async with session_factory() as session:
+    source = await session.get(IncidentSource, uuid.UUID(source_id))
+    assert source is not None
+    source.resource_mapping_status = "verified"
+    source.resource_mapping_verified_at = datetime.now(UTC)
+    await session.commit()
+
+  mapped = await client.patch(
+    f"/projects/{project_id}/sources/{source_id}",
+    json={"resource_mapping": {"service.name": "portfolio-api"}},
+    headers=_headers(owner),
+  )
+  invalid = await client.patch(
+    f"/projects/{project_id}/sources/{source_id}",
+    json={"resource_mapping": {"service.name": "  "}},
+    headers=_headers(owner),
+  )
+
+  assert mapped.status_code == 200
+  assert mapped.json()["resource_mapping"] == {
+    "service.name": "portfolio-api",
+  }
+  assert mapped.json()["resource_mapping_status"] == "unverified"
+  assert mapped.json()["resource_mapping_verified_at"] is None
+  assert invalid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_resource_discovery_and_mapping_verification_use_provider_data(
+  source_client,
+  monkeypatch,
+):
+  client, session_factory, _redis = source_client
+  monkeypatch.setattr(settings, "PROMETHEUS_ALLOWED_HOSTS", "prometheus.test:9090")
+  owner = await _create_user(session_factory, "mapping-verify-owner")
+  project_id = await _create_project(client, owner, "Mapping verification")
+  created = await client.post(
+    f"/projects/{project_id}/sources",
+    json={
+      "name": "Prometheus source",
+      "source_type": "prometheus",
+      "prometheus_url": "http://prometheus.test:9090",
+      "resource_mapping": {"job": "portfolio-api"},
+    },
+    headers=_headers(owner),
+  )
+  source_id = created.json()["id"]
+  monkeypatch.setattr(
+    resource_mapping_service,
+    "_discover_prometheus_labels",
+    lambda _source: asyncio.sleep(0, result=["job", "instance"]),
+  )
+  monkeypatch.setattr(
+    resource_mapping_service,
+    "_verify_mapping_exists",
+    lambda _source: asyncio.sleep(0, result=True),
+  )
+
+  discovered = await client.get(
+    f"/projects/{project_id}/sources/{source_id}/resources",
+    headers=_headers(owner),
+  )
+  verified = await client.post(
+    f"/projects/{project_id}/sources/{source_id}/resource-mapping/verify",
+    headers=_headers(owner),
+  )
+  changed = await client.patch(
+    f"/projects/{project_id}/sources/{source_id}",
+    json={"resource_mapping": {"job": "different-service"}},
+    headers=_headers(owner),
+  )
+
+  assert created.status_code == 201
+  assert discovered.status_code == 200
+  assert discovered.json()["labels"] == ["instance", "job"]
+  assert discovered.json()["values_returned"] is False
+  assert verified.status_code == 200
+  assert verified.json()["resource_mapping_status"] == "verified"
+  assert changed.status_code == 200
+  assert changed.json()["resource_mapping_status"] == "unverified"
+  assert changed.json()["resource_mapping_verified_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_overlapping_provider_mapping_cannot_be_verified_across_projects(
+  source_client,
+  monkeypatch,
+):
+  client, session_factory, _redis = source_client
+  monkeypatch.setattr(settings, "PROMETHEUS_ALLOWED_HOSTS", "prometheus.test:9090")
+  owner = await _create_user(session_factory, "mapping-overlap-owner")
+  project_ids = [
+    await _create_project(client, owner, "First monitoring project"),
+    await _create_project(client, owner, "Second monitoring project"),
+  ]
+  sources = []
+  for index, project_id in enumerate(project_ids):
+    sources.append(
+      await client.post(
+        f"/projects/{project_id}/sources",
+        json={
+          "name": f"Prometheus {index}",
+          "source_type": "prometheus",
+          "prometheus_url": (
+            "http://prometheus.test:9090"
+            if index == 0
+            else "http://prometheus.test:9090/"
+          ),
+          "resource_mapping": {"service": "shared"},
+        },
+        headers=_headers(owner),
+      ),
+    )
+  provider_check = AsyncMock(return_value=True)
+  monkeypatch.setattr(
+    resource_mapping_service,
+    "_verify_mapping_exists",
+    provider_check,
+  )
+
+  verification = await client.post(
+    f"/projects/{project_ids[0]}/sources/{sources[0].json()['id']}"
+    "/resource-mapping/verify",
+    headers=_headers(owner),
+  )
+
+  assert verification.status_code == 409
+  assert "overlaps another project's mapping" in verification.json()["detail"]
+  provider_check.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -555,6 +735,7 @@ async def test_prometheus_source_configuration_is_project_scoped_and_allowlisted
       "name": "Production Prometheus",
       "source_type": "prometheus",
       "prometheus_url": "http://prometheus.test:9090",
+      "resource_mapping": {"job": "api"},
     },
     headers=_headers(owner),
   )
@@ -595,6 +776,7 @@ async def test_prometheus_source_configuration_is_project_scoped_and_allowlisted
     "https://prometheus.test:9090/prometheus"
   )
   assert updated.json()["enabled"] is True
+  await _mark_resource_mapping_verified(session_factory, source_id)
   async with session_factory() as session:
     source = await get_project_prometheus_source(
       session,
@@ -1519,6 +1701,93 @@ async def test_grafana_webhook_lifecycle_is_idempotent_and_preserves_metadata(
 
 
 @pytest.mark.asyncio
+async def test_mismapped_monitoring_notification_is_rejected_without_partial_ingest(
+  source_client,
+):
+  client, session_factory, _redis = source_client
+  owner = await _create_user(session_factory, "unmapped-notification-owner")
+  project_id = await _create_project(client, owner, "Unmapped notification")
+  source = await _create_source(
+    client,
+    project_id,
+    owner,
+    source_type="alertmanager",
+  )
+  payload = _alertmanager_payload(
+    _alertmanager_alert("mapped-alert"),
+    _alertmanager_alert(
+      "wrong-service-alert",
+      labels={"service": "another-project"},
+    ),
+  )
+  response = await client.post(
+    f"/webhooks/sources/{source.json()['id']}/alertmanager",
+    json=payload,
+    headers={"Authorization": f"Bearer {source.json()['credential']}"},
+  )
+
+  assert response.status_code == 409
+  assert "does not match the project's resource mapping" in response.json()["detail"]
+  async with session_factory() as session:
+    assert await session.scalar(select(func.count()).select_from(AlertmanagerAlert)) == 0
+    assert await session.scalar(
+      select(func.count())
+      .select_from(Incident)
+      .where(Incident.project_id == project_id),
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_alert_sources_with_same_mapping_remain_isolated_between_projects(
+  source_client,
+):
+  client, session_factory, _redis = source_client
+  first_owner = await _create_user(session_factory, "mapped-alert-owner-one")
+  second_owner = await _create_user(session_factory, "mapped-alert-owner-two")
+  first_project = await _create_project(client, first_owner, "First alert project")
+  second_project = await _create_project(client, second_owner, "Second alert project")
+  first_source = await _create_source(
+    client,
+    first_project,
+    first_owner,
+    source_type="alertmanager",
+  )
+  second_source = await _create_source(
+    client,
+    second_project,
+    second_owner,
+    source_type="alertmanager",
+  )
+  payload = _alertmanager_payload(_alertmanager_alert("same-labels"))
+
+  first_response = await client.post(
+    f"/webhooks/sources/{first_source.json()['id']}/alertmanager",
+    json=payload,
+    headers={"Authorization": "Bearer " + first_source.json()["credential"]},
+  )
+  second_response = await client.post(
+    f"/webhooks/sources/{second_source.json()['id']}/alertmanager",
+    json=payload,
+    headers={"Authorization": "Bearer " + second_source.json()["credential"]},
+  )
+
+  assert first_response.status_code == second_response.status_code == 200
+  assert first_response.json()["alerts"][0]["incident_id"] != (
+    second_response.json()["alerts"][0]["incident_id"]
+  )
+  async with session_factory() as session:
+    incidents = list(
+      await session.scalars(
+        select(Incident).where(Incident.source_type == "alertmanager"),
+      ),
+    )
+  assert {incident.project_id for incident in incidents} == {
+    first_project,
+    second_project,
+  }
+
+
+@pytest.mark.asyncio
 async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
   source_client,
   monkeypatch,
@@ -1540,6 +1809,7 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
     owner,
     name="Automatic Loki",
     source_type="loki",
+    resource_mapping={"service_name": "demo-app"},
   )
   configured = await client.patch(
     f"/projects/{project_id}/sources/{loki_source.json()['id']}/loki",
@@ -1550,6 +1820,10 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
     headers=_headers(owner),
   )
   assert configured.status_code == 200
+  await _mark_resource_mapping_verified(
+    session_factory,
+    uuid.UUID(loki_source.json()["id"]),
+  )
 
   requests = []
   real_async_client = httpx.AsyncClient
@@ -1561,7 +1835,7 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
         200,
         json={
           "status": "success",
-          "data": ["environment", "job", "service_name", "detected_level"],
+          "data": ["environment", "job", "service", "service_name", "detected_level"],
         },
       )
     if request.url.path.endswith("/loki/api/v1/label/job/values"):
@@ -1573,6 +1847,11 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
       return httpx.Response(
         200,
         json={"status": "success", "data": ["demo-app"]},
+      )
+    if request.url.path.endswith("/loki/api/v1/label/service/values"):
+      return httpx.Response(
+        200,
+        json={"status": "success", "data": ["api"]},
       )
     if request.url.path.endswith("/loki/api/v1/label/environment/values"):
       return httpx.Response(
@@ -1592,6 +1871,7 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
                   "job": "opspilot-test",
                   "service_name": "demo-app",
                   "environment": "local",
+                  "service": "api",
                 },
                 "values": [
                   [str(int(datetime.now(UTC).timestamp() * 1_000_000_000)),
@@ -1642,7 +1922,7 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
   ]
   assert len(query_requests) == 1
   assert query_requests[0].url.params["query"] == (
-    '{environment="local",job="opspilot-test",service_name="demo-app"}'
+    '{environment="local",job="opspilot-test",service="api",service_name="demo-app"}'
   )
   async with session_factory() as session:
     evidence = list(
@@ -1658,6 +1938,7 @@ async def test_grafana_firing_automatically_retrieves_matching_loki_logs(
   assert evidence[0].original_content["selector_labels"] == {
     "environment": "local",
     "job": "opspilot-test",
+    "service": "api",
     "service_name": "demo-app",
   }
 
@@ -1719,6 +2000,7 @@ async def test_loki_source_configuration_encrypts_credentials_and_is_owner_only(
       "loki_tenant_id": "tenant-a",
       "loki_auth_type": "bearer",
       "loki_bearer_token": "do-not-return-this-token",
+      "resource_mapping": {"service_name": "portfolio-api"},
     },
     headers=_headers(owner),
   )
@@ -1760,6 +2042,9 @@ async def test_loki_source_configuration_encrypts_credentials_and_is_owner_only(
   assert updated.status_code == 200
   assert denied.status_code == 403
   assert updated.json()["loki_tenant_id"] == "tenant-b"
+  assert updated.json()["resource_mapping"] == {
+    "service_name": "portfolio-api",
+  }
   assert updated.json()["loki_auth_configured"] is True
   assert "do-not-return-this-password" not in updated.text
   assert "do-not-return-this-token" not in listed.text
@@ -1840,6 +2125,7 @@ async def test_loki_query_persists_bounded_results_and_deduplicates_evidence(
     },
     headers=_headers(owner),
   )
+  await _mark_resource_mapping_verified(session_factory, uuid.UUID(source_id))
   incident = await _create_labeled_test_incident(session_factory, project_id)
   calls = []
   real_async_client = httpx.AsyncClient
@@ -1933,6 +2219,7 @@ async def test_loki_empty_result_and_timeout_are_distinguished(
     json={"loki_url": "https://loki.test", "loki_auth_type": "none"},
     headers=_headers(owner),
   )
+  await _mark_resource_mapping_verified(session_factory, uuid.UUID(source_id))
   incident = await _create_labeled_test_incident(session_factory, project_id)
   real_async_client = httpx.AsyncClient
   empty_client = lambda *args, **kwargs: real_async_client(
@@ -1973,6 +2260,7 @@ async def test_loki_empty_result_and_timeout_are_distinguished(
     },
     headers=_headers(owner),
   )
+  await _mark_resource_mapping_verified(session_factory, uuid.UUID(source_id))
   authenticated_requests = []
   unauthorized_client = lambda *args, **kwargs: real_async_client(
     transport=httpx.MockTransport(
@@ -2054,6 +2342,7 @@ async def test_tempo_source_configuration_is_encrypted_and_owner_only(
       "trace_backend": "tempo",
       "trace_url": "https://tempo.test",
       "trace_service_name": "checkout-api",
+      "resource_mapping": {"service.name": "checkout-api"},
       "trace_auth_type": "bearer",
       "trace_bearer_token": "do-not-return-this-token",
       "trace_resource_attributes": {"deployment.environment.name": "production"},
@@ -2061,6 +2350,15 @@ async def test_tempo_source_configuration_is_encrypted_and_owner_only(
     headers=_headers(owner),
   )
   source_id = created.json()["id"]
+  invalid_mapping = await client.patch(
+    f"/projects/{project_id}/sources/{source_id}",
+    json={"resource_mapping": {"span.http.method": "GET"}},
+    headers=_headers(owner),
+  )
+  mapping_verification = await client.post(
+    f"/projects/{project_id}/sources/{source_id}/resource-mapping/verify",
+    headers=_headers(owner),
+  )
   partial_update = await client.patch(
     f"/projects/{project_id}/sources/{source_id}",
     json={"trace_service_name": "checkout-api-updated"},
@@ -2125,6 +2423,9 @@ async def test_tempo_source_configuration_is_encrypted_and_owner_only(
 
   assert invalid_host.status_code == 422
   assert created.status_code == 201
+  assert invalid_mapping.status_code == 200
+  assert mapping_verification.status_code == 409
+  assert "resource attributes" in mapping_verification.json()["detail"]
   assert created.json()["trace_backend"] == "tempo"
   assert created.json()["trace_auth_configured"] is True
   assert created.json()["trace_connection_status"] == "not_checked"
@@ -2162,11 +2463,13 @@ async def test_tempo_query_normalizes_and_deduplicates_incident_evidence(
       "trace_backend": "tempo",
       "trace_url": "https://tempo.test",
       "trace_service_name": "checkout-api",
+      "resource_mapping": {"service.name": "checkout-api"},
     },
     headers=_headers(owner),
   )
   assert source.status_code == 201
   source_id = source.json()["id"]
+  await _mark_resource_mapping_verified(session_factory, uuid.UUID(source_id))
   incident = await _create_labeled_test_incident(session_factory, project_id)
   trace_id = "a" * 32
   calls: list[httpx.Request] = []
@@ -2400,8 +2703,13 @@ async def test_tempo_auth_failure_and_timeout_do_not_create_incidents_or_evidenc
       "trace_backend": "tempo",
       "trace_url": "https://tempo.test",
       "trace_service_name": "checkout-api",
+      "resource_mapping": {"service.name": "checkout-api"},
     },
     headers=_headers(owner),
+  )
+  await _mark_resource_mapping_verified(
+    session_factory,
+    uuid.UUID(source.json()["id"]),
   )
   incident = await _create_labeled_test_incident(session_factory, project_id)
   end = datetime.now(UTC)
@@ -2455,8 +2763,11 @@ async def test_tempo_auth_failure_and_timeout_do_not_create_incidents_or_evidenc
 @pytest.mark.asyncio
 async def test_alertmanager_batch_creates_incidents_and_retries_are_idempotent(
   source_client,
+  monkeypatch,
 ):
   client, session_factory, _redis = source_client
+  monkeypatch.setattr(settings, "AI_INVESTIGATION_ENABLED", True)
+  monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr("test-gemini-key"))
   owner = await _create_user(session_factory, "alertmanager-owner")
   project_id = await _create_project(client, owner, "Alertmanager project")
   source = await _create_source(
@@ -2483,6 +2794,10 @@ async def test_alertmanager_batch_creates_incidents_and_retries_are_idempotent(
   assert first.status_code == retry.status_code == 200
   assert first.json()["received"] == 2
   assert first.json()["created"] == 2
+  assert all(
+    item["loki_retrieval"][0]["status"] == "skipped"
+    for item in first.json()["alerts"]
+  )
   assert [item["outcome"] for item in retry.json()["alerts"]] == [
     "updated",
     "updated",
@@ -2505,10 +2820,41 @@ async def test_alertmanager_batch_creates_incidents_and_retries_are_idempotent(
         ),
       ),
     )
+    jobs = list(await session.scalars(select(MonitoringInvestigationJob)))
   assert len(alerts) == 2
   assert len(incidents) == 2
   assert len(evidence) == 2
+  assert len(jobs) == 2
+  assert {job.status for job in jobs} == {"pending"}
   assert {alert.project_id for alert in alerts} == {project_id}
+  async with session_factory() as session:
+    for job in jobs:
+      saved_job = await session.get(MonitoringInvestigationJob, job.id)
+      assert saved_job is not None
+      saved_job.available_at = datetime.now(UTC) + timedelta(minutes=5)
+    await session.commit()
+  assert await _claim_next_job(session_factory) is None
+  async with session_factory() as session:
+    ready_job = await session.get(MonitoringInvestigationJob, jobs[0].id)
+    assert ready_job is not None
+    ready_job.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await session.commit()
+  claimed = await _claim_next_job(session_factory)
+  assert claimed is not None
+  job_id, attempt_count = claimed
+  assert attempt_count == 1
+  await _record_job_failure(
+    session_factory,
+    job_id,
+    attempt_count,
+    "temporary_failure",
+    False,
+  )
+  async with session_factory() as session:
+    retried_job = await session.get(MonitoringInvestigationJob, job_id)
+  assert retried_job is not None
+  assert retried_job.status == "retry"
+  assert retried_job.last_failure_code == "temporary_failure"
 
 
 @pytest.mark.asyncio
@@ -2662,8 +3008,13 @@ async def test_alertmanager_resolve_updates_existing_incident_and_is_repeat_safe
 
 
 @pytest.mark.asyncio
-async def test_alertmanager_unmatched_resolved_alert_is_ignored(source_client):
+async def test_alertmanager_unmatched_resolved_alert_is_ignored(
+  source_client,
+  monkeypatch,
+):
   client, session_factory, _redis = source_client
+  monkeypatch.setattr(settings, "AI_INVESTIGATION_ENABLED", True)
+  monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr("test-gemini-key"))
   owner = await _create_user(session_factory, "unmatched-owner")
   project_id = await _create_project(client, owner, "Unmatched project")
   source = await _create_source(
@@ -2690,6 +3041,102 @@ async def test_alertmanager_unmatched_resolved_alert_is_ignored(source_client):
       .select_from(Incident)
       .where(Incident.source_type == "alertmanager"),
     ) == 0
+    assert await session.scalar(
+      select(func.count()).select_from(MonitoringInvestigationJob),
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_graph_outcome_marks_monitoring_job_failed(
+  source_client,
+  monkeypatch,
+):
+  _client, session_factory, redis = source_client
+  monkeypatch.setattr(settings, "AI_INVESTIGATION_ENABLED", True)
+  monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr("test-gemini-key"))
+  owner = await _create_user(session_factory, "worker-terminal-owner")
+  project_id = await _create_project(
+    _client,
+    owner,
+    "Worker terminal project",
+  )
+  source_response = await _create_source(
+    _client,
+    project_id,
+    owner,
+    source_type="alertmanager",
+  )
+  source_id = uuid.UUID(source_response.json()["id"])
+  incident = await _create_labeled_test_incident(session_factory, project_id)
+  await _mark_resource_mapping_verified(session_factory, source_id)
+  async with session_factory() as session:
+    job = MonitoringInvestigationJob(
+      project_id=project_id,
+      source_id=source_id,
+      incident_id=incident.id,
+    )
+    session.add(job)
+    await session.commit()
+    job_id = job.id
+
+  class FakeClientContext:
+    async def __aenter__(self):
+      return object()
+
+    async def __aexit__(self, *_args):
+      return None
+
+  async def fail_graph(*, session, run, **_kwargs):
+    completed = await complete_agent_investigation_run(
+      session,
+      run.id,
+      {"outcome": "failed", "stop_reason": "model_failure"},
+    )
+    return completed, {"outcome": "failed"}
+
+  monkeypatch.setattr(
+    monitoring_investigation_worker,
+    "create_gemini_investigation_client",
+    FakeClientContext,
+  )
+  monkeypatch.setattr(
+    monitoring_investigation_worker,
+    "GeminiInvestigationModel",
+    lambda **_kwargs: object(),
+  )
+  monkeypatch.setattr(
+    monitoring_investigation_worker,
+    "create_tool_registry",
+    lambda **_kwargs: object(),
+  )
+  monkeypatch.setattr(
+    monitoring_investigation_worker,
+    "run_agent_investigation",
+    fail_graph,
+  )
+
+  processed = await monitoring_investigation_worker.process_next_monitoring_investigation_job(
+    session_factory,
+    redis,
+    object(),
+  )
+
+  assert processed is True
+  async with session_factory() as session:
+    saved_job = await session.get(MonitoringInvestigationJob, job_id)
+    runs = list(
+      await session.scalars(
+        select(InvestigationRun).where(
+          InvestigationRun.project_id == project_id,
+          InvestigationRun.incident_id == incident.id,
+        ),
+      ),
+    )
+  assert saved_job is not None
+  assert saved_job.status == "failed"
+  assert saved_job.last_failure_code == "investigation_graph_terminal_failure"
+  assert len(runs) == 1
+  assert runs[0].status == "failed"
 
 
 @pytest.mark.asyncio
@@ -2870,6 +3317,7 @@ async def test_docker_source_endpoints_enforce_project_membership(
     source_type="docker",
   )
   source_id = source.json()["id"]
+  await _mark_resource_mapping_verified(session_factory, uuid.UUID(source_id))
   monkeypatch.setattr(
     docker_api,
     "validate_docker_connection",
@@ -2880,7 +3328,7 @@ async def test_docker_source_endpoints_enforce_project_membership(
   monkeypatch.setattr(
     docker_api,
     "list_docker_containers",
-    lambda: _async_result(
+    lambda _mapping=None: _async_result(
       {"containers": [], "limit": 100, "truncated": False},
     ),
   )
@@ -2925,11 +3373,18 @@ async def test_docker_investigation_persists_deduplicated_incident_evidence(
     source_type="docker",
   )
   source_id = uuid.UUID(source.json()["id"])
+  await _mark_resource_mapping_verified(session_factory, source_id)
   incident = await _create_labeled_test_incident(session_factory, project_id)
 
   is_available = True
 
-  async def collect(source_uuid, project_uuid, container_id, log_tail_lines):
+  async def collect(
+    source_uuid,
+    project_uuid,
+    container_id,
+    log_tail_lines,
+    _resource_mapping=None,
+  ):
     evidence = (
       {"container": {"state": {"status": "running"}}}
       if is_available
@@ -3030,6 +3485,9 @@ async def test_combined_incident_investigation_collects_all_available_evidence(
           trace_auth_type="none",
           trace_service_name="checkout-api",
           trace_resource_attributes={},
+          resource_mapping={"service.name": "checkout-api"},
+          resource_mapping_status="verified",
+          resource_mapping_verified_at=datetime.now(UTC),
           credential_hash="a" * 64,
         ),
         IncidentSource(
@@ -3039,6 +3497,9 @@ async def test_combined_incident_investigation_collects_all_available_evidence(
           source_type="loki",
           loki_url="http://loki.test:3100",
           loki_auth_type="none",
+          resource_mapping={"service": "api"},
+          resource_mapping_status="verified",
+          resource_mapping_verified_at=datetime.now(UTC),
           credential_hash="b" * 64,
         ),
         IncidentSource(
@@ -3046,6 +3507,9 @@ async def test_combined_incident_investigation_collects_all_available_evidence(
           project_id=project_id,
           name="Combined Docker",
           source_type="docker",
+          resource_mapping={"service": "api"},
+          resource_mapping_status="verified",
+          resource_mapping_verified_at=datetime.now(UTC),
           credential_hash="c" * 64,
         ),
       ],
@@ -3139,6 +3603,7 @@ async def test_combined_incident_investigation_collects_all_available_evidence(
     requested_project_id,
     container_id,
     log_tail_lines,
+    _resource_mapping=None,
   ):
     assert source_id == docker_source_id
     assert requested_project_id == project_id
@@ -3376,6 +3841,9 @@ async def test_combined_prometheus_investigation_persists_partial_evidence(
         source_type="prometheus",
         prometheus_url="http://prometheus.test:9090",
         prometheus_auth_type="none",
+        resource_mapping={"job": "postgres"},
+        resource_mapping_status="verified",
+        resource_mapping_verified_at=datetime.now(UTC),
         credential_hash="p" * 64,
       ),
     )

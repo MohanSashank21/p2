@@ -155,6 +155,7 @@ async def create_source(
     trace_resource_attributes=(
       request.trace_resource_attributes if request.source_type == "traces" else None
     ),
+    resource_mapping=request.resource_mapping,
     credential_hash=_credential_hash(credential),
     enabled=True,
   )
@@ -190,6 +191,10 @@ async def update_prometheus_source(
   source.prometheus_url = str(request.prometheus_url).rstrip("/")
   source.prometheus_auth_type = request.prometheus_auth_type
   source.prometheus_auth_ciphertext = auth_ciphertext
+  if "resource_mapping" in request.model_fields_set:
+    source.resource_mapping = request.resource_mapping
+  source.resource_mapping_status = "unverified"
+  source.resource_mapping_verified_at = None
   source.enabled = request.enabled
   source.prometheus_connection_status = "not_checked"
   source.prometheus_last_checked_at = None
@@ -218,6 +223,10 @@ async def update_loki_source(
     request.loki_password,
     request.loki_bearer_token,
   )
+  if "resource_mapping" in request.model_fields_set:
+    source.resource_mapping = request.resource_mapping
+  source.resource_mapping_status = "unverified"
+  source.resource_mapping_verified_at = None
   source.enabled = request.enabled
   await session.commit()
   await session.refresh(source)
@@ -247,6 +256,10 @@ async def update_trace_source(
   )
   source.trace_service_name = request.trace_service_name
   source.trace_resource_attributes = request.trace_resource_attributes
+  if "resource_mapping" in request.model_fields_set:
+    source.resource_mapping = request.resource_mapping
+  source.resource_mapping_status = "unverified"
+  source.resource_mapping_verified_at = None
   source.trace_connection_status = "not_checked"
   source.trace_last_checked_at = None
   source.enabled = request.enabled
@@ -334,7 +347,7 @@ async def update_source(
   source = await _get_managed_source(session, project_id, source_id, user)
   fields_set = request.model_fields_set
   provider_fields = fields_set.difference(
-    {"name", "enabled", "environment_id"},
+    {"name", "enabled", "environment_id", "resource_mapping"},
   )
   provider_fields_by_type = {
     "loki": {
@@ -390,6 +403,10 @@ async def update_source(
       if environment is None:
         raise ProjectNotFoundError("Environment not found in this project")
     source.environment_id = request.environment_id
+  if "resource_mapping" in fields_set:
+    source.resource_mapping = request.resource_mapping
+    source.resource_mapping_status = "unverified"
+    source.resource_mapping_verified_at = None
 
   auth_changed = False
   if source.source_type == "loki":
@@ -403,6 +420,8 @@ async def update_source(
     if "loki_url" in fields_set:
       validate_loki_url(str(url))
       source.loki_url = str(url).rstrip("/")
+      source.resource_mapping_status = "unverified"
+      source.resource_mapping_verified_at = None
     tenant_id = (
       request.loki_tenant_id
       if "loki_tenant_id" in fields_set
@@ -414,6 +433,9 @@ async def update_source(
       raise SourceConfigurationError(str(error)) from error
     source.loki_tenant_id = tenant_id
     auth_changed = _update_source_auth(source, request, fields_set, "loki")
+    if "loki_tenant_id" in fields_set or auth_changed:
+      source.resource_mapping_status = "unverified"
+      source.resource_mapping_verified_at = None
   elif source.source_type == "prometheus":
     url = request.prometheus_url or (
       _http_url_adapter.validate_python(source.prometheus_url)
@@ -438,6 +460,8 @@ async def update_source(
     if "prometheus_url" in fields_set or auth_changed:
       source.prometheus_connection_status = "not_checked"
       source.prometheus_last_checked_at = None
+      source.resource_mapping_status = "unverified"
+      source.resource_mapping_verified_at = None
   elif source.source_type == "traces":
     url = request.trace_url or (
       _http_url_adapter.validate_python(source.trace_url)
@@ -487,6 +511,19 @@ async def update_source(
     if "trace_url" in fields_set or auth_changed:
       source.trace_connection_status = "not_checked"
       source.trace_last_checked_at = None
+    if (
+      fields_set.intersection(
+        {
+          "trace_url",
+          "trace_tenant_id",
+          "trace_service_name",
+          "trace_resource_attributes",
+        },
+      )
+      or auth_changed
+    ):
+      source.resource_mapping_status = "unverified"
+      source.resource_mapping_verified_at = None
 
   try:
     await session.commit()
@@ -647,6 +684,17 @@ async def get_project_loki_source(
   if source.loki_url is None or source.loki_auth_type is None:
     raise SourceConfigurationError("Loki source is not configured")
   return source
+
+
+def require_verified_resource_mapping(source: IncidentSource) -> dict[str, str]:
+  if (
+    source.resource_mapping_status != "verified"
+    or not source.resource_mapping
+  ):
+    raise SourceConfigurationError(
+      "A verified project resource mapping is required before querying this source",
+    )
+  return source.resource_mapping
 
 
 async def list_sources(

@@ -38,6 +38,7 @@ class LokiConnection:
   tenant_id: str | None
   auth_type: str
   auth_ciphertext: str | None
+  resource_mapping: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -305,6 +306,29 @@ async def query_loki(
   limit: int,
 ) -> LokiQueryResult:
   validate_loki_url(connection.base_url)
+  if connection.resource_mapping is not None:
+    if not connection.resource_mapping:
+      raise LokiIntegrationError(
+        409,
+        "A verified Loki resource mapping is required",
+      )
+    if not query.startswith("{") or "}" not in query:
+      raise LokiIntegrationError(
+        422,
+        "Loki query must begin with a bounded stream selector",
+      )
+    selector_end = query.index("}")
+    selector = query[1:selector_end]
+    for key, value in connection.resource_mapping.items():
+      matcher = re.compile(
+        rf"(?:^|,)\s*{re.escape(key)}\s*=\s*"
+        rf"{re.escape(json.dumps(value, ensure_ascii=False))}\s*(?:,|$)",
+      )
+      if matcher.search(selector) is None:
+        raise LokiIntegrationError(
+          422,
+          "Loki stream selector must match the verified project mapping",
+        )
   headers, auth = _request_headers(connection)
   url = f"{connection.base_url.rstrip('/')}/loki/api/v1/query_range"
   params = {
@@ -401,6 +425,7 @@ async def automatically_retrieve_loki_logs(
         IncidentSource.project_id == project_id,
         IncidentSource.source_type == "loki",
         IncidentSource.enabled.is_(True),
+        IncidentSource.resource_mapping_status == "verified",
       )
       .order_by(IncidentSource.created_at, IncidentSource.id),
     ),
@@ -425,6 +450,20 @@ async def automatically_retrieve_loki_logs(
   )
   results: list[LokiAutomaticRetrievalResult] = []
   for source in sources:
+    if not source.resource_mapping or any(
+      alert_labels.get(key) != value
+      for key, value in source.resource_mapping.items()
+    ):
+      results.append(
+        LokiAutomaticRetrievalResult(
+          source_id=source.id,
+          status="skipped",
+          detail=(
+            "The alert does not match this Loki source's verified project mapping"
+          ),
+        ),
+      )
+      continue
     existing_evidence = await session.scalar(
       select(IncidentEvidence.id)
       .where(
@@ -461,6 +500,7 @@ async def automatically_retrieve_loki_logs(
       tenant_id=source.loki_tenant_id,
       auth_type=source.loki_auth_type or "none",
       auth_ciphertext=source.loki_auth_ciphertext,
+      resource_mapping=source.resource_mapping,
     )
     try:
       selector_labels = await discover_loki_selector_labels(
@@ -480,6 +520,10 @@ async def automatically_retrieve_loki_logs(
           ),
         )
         continue
+      selector_labels = {
+        **source.resource_mapping,
+        **selector_labels,
+      }
       query = "{" + ",".join(
         f"{key}={json.dumps(value, ensure_ascii=False)}"
         for key, value in sorted(selector_labels.items())

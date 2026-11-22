@@ -40,6 +40,7 @@ class TempoConnection:
   tenant_id: str | None
   auth_type: str
   auth_ciphertext: str | None
+  resource_mapping: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -569,6 +570,46 @@ async def query_tempo(
   query: TraceQuery,
 ) -> TraceQueryResult:
   validate_tempo_url(connection.base_url)
+  if connection.resource_mapping is not None:
+    if not connection.resource_mapping:
+      raise TraceIntegrationError(
+        409,
+        "A verified Tempo resource mapping is required",
+      )
+    mapped_service = connection.resource_mapping.get("service.name")
+    if query.service_name is not None and mapped_service is not None:
+      if query.service_name != mapped_service:
+        raise TraceIntegrationError(
+          422,
+          "Trace service filter conflicts with the verified project mapping",
+        )
+    mapped_attributes = {
+      key: value
+      for key, value in connection.resource_mapping.items()
+      if key != "service.name"
+    }
+    if any(
+      key in query.resource_attributes
+      and query.resource_attributes[key] != value
+      for key, value in mapped_attributes.items()
+    ):
+      raise TraceIntegrationError(
+        422,
+        "Trace resource filters conflict with the verified project mapping",
+      )
+    query = TraceQuery(
+      trace_id=query.trace_id,
+      service_name=query.service_name or mapped_service,
+      span_status=query.span_status,
+      resource_attributes={
+        **query.resource_attributes,
+        **mapped_attributes,
+      },
+      span_attributes=query.span_attributes,
+      start=query.start,
+      end=query.end,
+      limit=query.limit,
+    )
   if query.start.tzinfo is None or query.end.tzinfo is None:
     raise TraceIntegrationError(422, "Trace query times must include a timezone")
   if query.end <= query.start:
@@ -785,6 +826,7 @@ async def retrieve_incident_traces(
     tenant_id=source.trace_tenant_id,
     auth_type=source.trace_auth_type or "none",
     auth_ciphertext=source.trace_auth_ciphertext,
+    resource_mapping=source.resource_mapping,
   )
   source_id = source.id
   await session.rollback()

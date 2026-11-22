@@ -22,6 +22,7 @@ from app.db.github import (
   GitHubRepository,
   GitHubWebhookEvent,
 )
+from app.db.repository_analysis_job import RepositoryAnalysisJob
 from app.db.project_membership import ProjectMembership
 from app.db.user import User
 from app.services import github_service
@@ -259,6 +260,27 @@ async def connect_repository(
       status="active",
     )
     session.add(github_repository)
+  await session.flush()
+  pending_analysis = await session.scalar(
+    select(RepositoryAnalysisJob.id)
+    .where(
+      RepositoryAnalysisJob.project_id == project_id,
+      RepositoryAnalysisJob.github_repository_id == github_repository.id,
+      RepositoryAnalysisJob.status.in_(("pending", "processing", "retry")),
+    )
+    .limit(1),
+  )
+  if pending_analysis is None:
+    session.add(
+      RepositoryAnalysisJob(
+        project_id=project_id,
+        github_repository_id=github_repository.id,
+        requested_by_user_id=user.id,
+        status="pending",
+        progress={"stage": "queued", "percent": 0},
+        attempt_count=0,
+      ),
+    )
   try:
     await session.commit()
   except IntegrityError as error:
@@ -427,7 +449,7 @@ async def check_installation_health(
   return {
     "healthy": True,
     "installation_id": installation.installation_id,
-    "repository_accessible": bool(repositories) or installation.status == "active",
+    "repository_accessible": bool(repositories),
   }
 
 

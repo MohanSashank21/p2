@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import json
 import math
+import re
 import socket
 import uuid
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ class PrometheusConnection:
   base_url: str
   auth_type: str
   auth_ciphertext: str | None
+  resource_mapping: dict[str, str] | None = None
 
 
 PrometheusQueryRequest = (
@@ -503,6 +505,31 @@ async def query_prometheus(
   request: PrometheusQueryRequest,
 ) -> PrometheusQueryResult:
   validate_prometheus_url(connection.base_url)
+  if connection.resource_mapping is not None:
+    if not connection.resource_mapping:
+      raise _query_error(
+        409,
+        "resource_mapping_required",
+        "Prometheus source has no verified resource mapping",
+      )
+    labels = sorted(connection.resource_mapping)
+    if any(
+      re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", label) is None
+      for label in labels
+    ):
+      raise _query_error(
+        409,
+        "resource_mapping_invalid",
+        "Prometheus resource mapping contains an invalid label",
+      )
+    selector = "{" + ",".join(
+      f'{label}={json.dumps(connection.resource_mapping[label], ensure_ascii=False)}'
+      for label in labels
+    ) + "}"
+    expression = (
+      f"({request.expression}) and on ({', '.join(labels)}) {selector}"
+    )
+    request = request.model_copy(update={"expression": expression})
   timeout_seconds, series_limit, _evaluation_points = _validate_query_request(
     request,
   )

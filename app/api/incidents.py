@@ -111,6 +111,7 @@ from app.services.redis_service import (
 )
 from app.services.source_service import get_project_loki_source
 from app.services.source_service import get_project_trace_source
+from app.services.source_service import require_verified_resource_mapping
 from app.services.trace_service import (
   TraceQuery,
   retrieve_incident_traces,
@@ -870,6 +871,26 @@ async def retrieve_loki_logs(
       status_code=422,
       detail="Incident has no Grafana or Alertmanager labels to select Loki logs",
     )
+  try:
+    resource_mapping = require_verified_resource_mapping(source)
+  except SourceConfigurationError as error:
+    raise HTTPException(status_code=409, detail=str(error)) from error
+  if any(
+    labels.get(key) != value
+    for key, value in resource_mapping.items()
+  ):
+    raise HTTPException(
+      status_code=422,
+      detail="Incident labels do not match this Loki source's verified project mapping",
+    )
+  if any(
+    request.labels.get(key) not in {None, value}
+    for key, value in resource_mapping.items()
+  ):
+    raise HTTPException(
+      status_code=422,
+      detail="Loki selector conflicts with the verified project resource mapping",
+    )
   if any(labels.get(key) != value for key, value in request.labels.items()):
     raise HTTPException(
       status_code=422,
@@ -890,15 +911,20 @@ async def retrieve_loki_logs(
       headers={"Retry-After": "60"},
     ) from error
 
+  selector_labels = {
+    **resource_mapping,
+    **request.labels,
+  }
   query = "{" + ",".join(
     f"{key}={json.dumps(value, ensure_ascii=False)}"
-    for key, value in sorted(request.labels.items())
+    for key, value in sorted(selector_labels.items())
   ) + "}"
   connection = LokiConnection(
     base_url=source.loki_url or "",
     tenant_id=source.loki_tenant_id,
     auth_type=source.loki_auth_type or "none",
     auth_ciphertext=source.loki_auth_ciphertext,
+    resource_mapping=resource_mapping,
   )
   source_id = source.id
   incident_id = incident.id
@@ -916,7 +942,7 @@ async def retrieve_loki_logs(
       project_id,
       incident_id,
       source_id,
-      request.labels,
+      selector_labels,
       result,
     )
   except LokiIntegrationError as error:
@@ -962,6 +988,11 @@ async def retrieve_incident_traces_endpoint(
   except SourceConfigurationError as error:
     raise HTTPException(status_code=409, detail=str(error)) from error
 
+  try:
+    resource_mapping = require_verified_resource_mapping(source)
+  except SourceConfigurationError as error:
+    raise HTTPException(status_code=409, detail=str(error)) from error
+
   is_trace_id_query = request.trace_id is not None
   service_name = request.service_name or (
     source.trace_service_name if not is_trace_id_query else None
@@ -970,6 +1001,11 @@ async def retrieve_incident_traces_endpoint(
     dict(request.resource_attributes)
     if is_trace_id_query
     else {
+      **{
+        key: value
+        for key, value in resource_mapping.items()
+        if key != "service.name"
+      },
       **(source.trace_resource_attributes or {}),
       **request.resource_attributes,
     }

@@ -17,6 +17,7 @@ from app.db import (
   investigation_run,
   project,
   project_membership,
+  repository_analysis_job,
   user,
 )
 

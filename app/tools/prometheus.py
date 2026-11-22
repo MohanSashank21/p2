@@ -14,7 +14,10 @@ from app.services.prometheus_service import (
   query_prometheus,
 )
 from app.services.redis_service import rate_limit_prometheus_queries
-from app.services.source_service import get_project_prometheus_source
+from app.services.source_service import (
+  get_project_prometheus_source,
+  require_verified_resource_mapping,
+)
 from app.tools.contracts import (
   ToolContext,
   ToolDefinition,
@@ -49,12 +52,14 @@ async def _query_prometheus(
     )
     if source.prometheus_url is None:
       raise SourceConfigurationError("Prometheus source is not configured")
+    resource_mapping = require_verified_resource_mapping(source)
     await rate_limit_prometheus_queries(context.redis, source.id)
     result = await query_prometheus(
       PrometheusConnection(
         base_url=source.prometheus_url,
         auth_type=source.prometheus_auth_type or "none",
         auth_ciphertext=source.prometheus_auth_ciphertext,
+        resource_mapping=resource_mapping,
       ),
       arguments,
     )

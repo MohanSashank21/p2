@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -92,6 +92,22 @@ class GitHubWorkflowInvestigationResponse(BaseModel):
   logs: str | None
   logs_available: bool
   logs_truncated: bool
+
+
+class RepositoryAnalysisJobResponse(BaseModel):
+  id: str
+  project_id: str
+  repository_id: int
+  status: Literal["pending", "processing", "retry", "completed", "failed"]
+  progress: dict[str, Any]
+  attempt_count: int
+  failure_code: str | None
+  failure_detail: str | None
+  analyzed_commit_sha: str | None
+  profile: dict[str, Any] | None
+  created_at: datetime
+  started_at: datetime | None
+  completed_at: datetime | None
 
 
 class GitHubWebhookResponse(BaseModel):

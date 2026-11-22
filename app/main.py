@@ -15,6 +15,12 @@ from app.core.telemetry import configure_tracing
 from app.db.database import AsyncSessionLocal, check_database_connection, engine
 from app.api.router import api_router
 from app.services.github_event_worker import run_github_event_worker
+from app.services.monitoring_investigation_worker import (
+  run_monitoring_investigation_worker,
+)
+from app.services.repository_analysis_worker import (
+  run_repository_analysis_worker,
+)
 from app.services.investigation_checkpointer import (
   open_postgres_investigation_checkpointer,
 )
@@ -36,6 +42,8 @@ async def lifespan(app: FastAPI):
   
   app.state.redis = redis_client
   worker_task: asyncio.Task | None = None
+  monitoring_worker_task: asyncio.Task | None = None
+  repository_analysis_worker_task: asyncio.Task | None = None
   metrics_server = None
   metrics_task: asyncio.Task[None] | None = None
   try:
@@ -50,9 +58,32 @@ async def lifespan(app: FastAPI):
       worker_task = asyncio.create_task(
         run_github_event_worker(AsyncSessionLocal),
       )
+      repository_analysis_worker_task = asyncio.create_task(
+        run_repository_analysis_worker(AsyncSessionLocal),
+      )
+      if settings.AI_INVESTIGATION_ENABLED and settings.GEMINI_API_KEY is not None:
+        monitoring_worker_task = asyncio.create_task(
+          run_monitoring_investigation_worker(
+            AsyncSessionLocal,
+            redis_client,
+            app.state.investigation_checkpointer,
+          ),
+        )
       try:
         yield
       finally:
+        if repository_analysis_worker_task is not None:
+          repository_analysis_worker_task.cancel()
+          try:
+            await repository_analysis_worker_task
+          except asyncio.CancelledError:
+            pass
+        if monitoring_worker_task is not None:
+          monitoring_worker_task.cancel()
+          try:
+            await monitoring_worker_task
+          except asyncio.CancelledError:
+            pass
         if worker_task is not None:
           worker_task.cancel()
           try:
